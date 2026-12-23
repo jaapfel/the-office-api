@@ -39,10 +39,11 @@ def chat(monkeypatch):
     import main
 
     calls = []
+    reply = SimpleNamespace(text="An answer")
 
     def generate_content(**kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(text="An answer")
+        return reply
 
     monkeypatch.setattr(
         main, "client", SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
@@ -54,7 +55,7 @@ def chat(monkeypatch):
         assert response.status_code == 200
         return response.json()
 
-    yield SimpleNamespace(send=send, calls=calls, search=fake_module.search_engine)
+    yield SimpleNamespace(send=send, calls=calls, reply=reply, main=main, search=fake_module.search_engine)
     sys.modules.pop("main", None)
 
 
@@ -101,3 +102,11 @@ def test_long_or_malformed_history(chat):
 def test_empty_message_does_not_call_the_model(chat):
     assert "Please ask a question" in chat.send("")["response"]
     assert chat.calls == []
+
+
+def test_off_topic_question_gets_the_default_response(chat):
+    chat.reply.text = "OFF_TOPIC\n"
+    assert chat.send("What is the capital of France?") == {
+        "response": chat.main.CHAT_OFF_TOPIC_RESPONSE
+    }
+    assert "reply with exactly OFF_TOPIC" in chat.calls[0]["config"].system_instruction
