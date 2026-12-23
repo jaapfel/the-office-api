@@ -1,10 +1,13 @@
 import hashlib
 import os
+import random
+import re
 import zipfile
 import zlib
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
+from characters import CharacterIndex, mention_pattern
 from database import SessionLocal, ScriptModel
 
 MODEL_NAME = 'all-MiniLM-L6-v2'
@@ -12,6 +15,9 @@ MODEL_NAME = 'all-MiniLM-L6-v2'
 # on a CPU, so the file is committed. It is rebuilt automatically whenever the
 # script lines or MODEL_NAME change; commit the new file when that happens.
 EMBEDDINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "script_embeddings.npz")
+
+# "[whispers to Dwight] See?" does not say his name out loud
+STAGE_DIRECTION = re.compile(r"\[.*?\]")
 
 
 def _fingerprint(texts):
@@ -40,6 +46,7 @@ class ScriptVectorSearch:
         self.model = None
         self.scripts_cache = []
         self.embeddings_cache = None
+        self.characters = None
         self.load_and_initialize()
 
     def load_and_initialize(self):
@@ -66,6 +73,8 @@ class ScriptVectorSearch:
             'line_text': r.line_text,
             'viewers': r.us_viewers_millions
         } for r in results]
+
+        self.characters = CharacterIndex(s['speaker'] for s in self.scripts_cache)
 
         texts = [s['line_text'] for s in self.scripts_cache]
         fingerprint = _fingerprint(texts)
@@ -105,21 +114,78 @@ class ScriptVectorSearch:
             print("Search index is empty.")
             return []
 
-        query_vector = _normalize(self.model.encode([query]))[0]
-        similarities = self.embeddings_cache @ query_vector
+        similarities = self._similarities(query)
         top_indices = np.argsort(similarities)[::-1][:top_k]
+        return [self._result(idx, similarities[idx]) for idx in top_indices]
 
-        results = []
-        for idx in top_indices:
-            score = float(similarities[idx]) * 100
-            item = self.scripts_cache[idx]
-            results.append({
-                "episode": f"S{item['season']}E{item['episode']}",
-                "character": item['speaker'],
-                "line": item['line_text'],
-                "viewers_millions": item['viewers'],
-                "score": round(score, 1)
-            })
-        return results
+    def search_character(self, query: str, limit: int = 5):
+        """If the query names a character, find lines they say and lines by others that name them.
+
+        Lines are ranked by the rest of the query. When the query is only a name there is
+        nothing to rank by, so they are a mix from the whole series, without scores.
+        """
+        found = self.characters.find(query) if self.characters else None
+        if not found:
+            return None
+        name, topic = found
+
+        mentions_name = mention_pattern(name).search
+        said_by, mentions = [], []
+        for idx, item in enumerate(self.scripts_cache):
+            if self.characters.name_for(item['speaker']) == name:
+                said_by.append(idx)
+            elif mentions_name(STAGE_DIRECTION.sub("", item['line_text'])):
+                mentions.append(idx)
+
+        similarities = self._similarities(topic) if topic else None
+
+        def section(indices):
+            if similarities is not None:
+                indices = sorted(indices, key=lambda idx: -similarities[idx])
+            else:
+                indices = self._browse_order(indices, name)
+            # The same short line can occur many times
+            unique = {}
+            for idx in indices:
+                unique.setdefault(self.scripts_cache[idx]['line_text'], idx)
+            unique = list(unique.values())
+            return {
+                "total": len(unique),
+                "results": [
+                    self._result(idx, None if similarities is None else similarities[idx])
+                    for idx in unique[:limit]
+                ]
+            }
+
+        return {
+            "name": name,
+            "topic": topic,
+            "said_by": section(said_by),
+            "mentions": section(mentions)
+        }
+
+    def _browse_order(self, indices, name):
+        """Shuffle the same way every time, with the less readable lines last."""
+        def is_readable(idx):
+            text = self.scripts_cache[idx]['line_text']
+            # Some script lines have characters that were lost in an earlier conversion
+            return 8 <= len(text.split()) <= 40 and "\ufffd" not in text
+
+        shuffled = list(indices)
+        random.Random(name).shuffle(shuffled)
+        return sorted(shuffled, key=lambda idx: not is_readable(idx))
+
+    def _similarities(self, query):
+        return self.embeddings_cache @ _normalize(self.model.encode([query]))[0]
+
+    def _result(self, idx, similarity):
+        item = self.scripts_cache[idx]
+        return {
+            "episode": f"S{item['season']}E{item['episode']}",
+            "character": item['speaker'],
+            "line": item['line_text'],
+            "viewers_millions": item['viewers'],
+            "score": None if similarity is None else round(float(similarity) * 100, 1)
+        }
 
 search_engine = ScriptVectorSearch()
