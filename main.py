@@ -132,6 +132,7 @@ def search_quotes(q: str = Query(..., description="Natural language search query
     return {"query": q, "results": search_engine.search(q, top_k=4)}
 
 CHAT_SCRIPT_LINES = 12
+CHAT_MIN_LINE_WORDS = 5
 CHAT_HISTORY_MESSAGES = 10
 
 CHAT_INSTRUCTIONS = """
@@ -170,7 +171,12 @@ def find_chat_script_lines(user_query, history):
 
     lines = []
     for query in queries:
-        for line in search_engine.search(query, top_k=CHAT_SCRIPT_LINES // len(queries)):
+        # Lines like "Michael." or "Why?" score high but say nothing, so fetch extra and skip them
+        matches = [
+            line for line in search_engine.search(query, top_k=CHAT_SCRIPT_LINES * 10)
+            if len(line["line"].split()) >= CHAT_MIN_LINE_WORDS
+        ]
+        for line in matches[:CHAT_SCRIPT_LINES // len(queries)]:
             if not any(
                 (line["episode"], line["character"], line["line"])
                 == (seen["episode"], seen["character"], seen["line"])

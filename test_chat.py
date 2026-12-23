@@ -18,13 +18,16 @@ class FakeSearch:
 
     def search(self, query, top_k=4):
         self.queries.append(query)
-        return [{
-            "episode": "S2E12",
-            "character": "Michael",
-            "line": "I burned my foot.",
-            "viewers_millions": 9.5,
-            "score": 80.0,
-        }]
+        return [
+            {
+                "episode": "S2E12",
+                "character": "Michael",
+                "line": text,
+                "viewers_millions": 9.5,
+                "score": 80.0,
+            }
+            for text in ("Michael.", "I burned my foot today.")
+        ]
 
 
 @pytest.fixture
@@ -63,7 +66,8 @@ def test_question_is_sent_with_script_lines(chat):
     assert chat.send("What did Michael burn?") == {"response": "An answer"}
     [(role, text)] = sent(chat.calls[0])
     assert role == "user"
-    assert "[S2E12, 9.5M viewers] Michael: I burned my foot." in text
+    assert "[S2E12, 9.5M viewers] Michael: I burned my foot today." in text
+    assert "Michael: Michael." not in text
     assert "User Question: What did Michael burn?" in text
 
 
@@ -77,7 +81,7 @@ def test_follow_up_uses_history_as_the_dashboard_sends_it(chat):
     assert messages[:2] == [("user", "What did Michael burn?"), ("model", "His foot.")]
     assert len(messages) == 3
     assert messages[2][1].count("And Dwight?") == 1
-    assert messages[2][1].count("I burned my foot.") == 1
+    assert messages[2][1].count("I burned my foot today.") == 1
     assert chat.search.queries == ["And Dwight?", "What did Michael burn? And Dwight?"]
 
 
