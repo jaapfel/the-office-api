@@ -10,6 +10,7 @@ from sqlalchemy import func
 from database import init_db, get_db, ScriptModel, SessionLocal
 from vector_search import search_engine
 from google import genai
+from google.genai import types
 
 app = FastAPI(title="Dunder Mifflin Analytics API", version="2.0")
 
@@ -130,27 +131,84 @@ def analyze_episode_sentiment(data: dict):
 def search_quotes(q: str = Query(..., description="Natural language search query")):
     return {"query": q, "results": search_engine.search(q, top_k=4)}
 
+CHAT_SCRIPT_LINES = 12
+CHAT_HISTORY_MESSAGES = 10
+
+CHAT_INSTRUCTIONS = """
+You are an expert AI data analytics assistant specialized in the American TV show 'The Office', its script lines, character dynamics, and live broadcast viewership ratings.
+
+Each user question comes with script lines retrieved from the database, with the US viewers of the episode each line is from. Use the ones that are relevant to answer the question intelligently and analytically. Do not just list quotes: evaluate them, explain trends, and provide deep context. Cite the season and episode of the lines you use.
+
+The retrieved lines are a small sample of the scripts, not all of them. If they do not contain the answer, say so instead of inventing quotes or numbers.
+"""
+
+def clean_chat_history(history, user_query):
+    """Return the earlier messages as {"role", "text"}, starting with a user message."""
+    messages = [
+        {"role": m["role"], "text": m["text"]}
+        for m in (history if isinstance(history, list) else [])
+        if isinstance(m, dict)
+        and m.get("role") in ("user", "assistant")
+        and isinstance(m.get("text"), str)
+        and m["text"].strip()
+    ]
+    # The dashboard includes the question being asked as the last history item
+    if messages and messages[-1] == {"role": "user", "text": user_query}:
+        messages.pop()
+
+    messages = messages[-CHAT_HISTORY_MESSAGES:]
+    while messages and messages[0]["role"] != "user":
+        messages.pop(0)
+    return messages
+
+def find_chat_script_lines(user_query, history):
+    """Search on the question, and for follow-ups also on the previous question with it."""
+    queries = [user_query]
+    previous_questions = [m["text"] for m in history if m["role"] == "user"]
+    if previous_questions:
+        queries.append(f"{previous_questions[-1]} {user_query}")
+
+    lines = []
+    for query in queries:
+        for line in search_engine.search(query, top_k=CHAT_SCRIPT_LINES // len(queries)):
+            if not any(
+                (line["episode"], line["character"], line["line"])
+                == (seen["episode"], seen["character"], seen["line"])
+                for seen in lines
+            ):
+                lines.append(line)
+    return lines
+
 @app.post("/api/chat")
 def chat_with_office_ai(data: dict):
     user_query = data.get("message", "")
-    history = data.get("history", [])
 
     if not user_query:
         return {"response": "Please ask a question about The Office scripts or viewership!"}
 
-    prompt = f"""
-    You are an expert AI data analytics assistant specialized in the American TV show 'The Office', its script lines, character dynamics, and live broadcast viewership ratings.
-
-    Use the following retrieved script lines and viewership data from the database to answer the user's question intelligently and analytically. Do not just list quotes—evaluate them, explain trends, and provide deep context.
-
-    User Question: {user_query}
-    """
-
     try:
-        # Modern client generation call
+        history = clean_chat_history(data.get("history"), user_query)
+        script_lines = "\n".join(
+            f"[{line['episode']}, {line['viewers_millions']}M viewers] {line['character']}: {line['line']}"
+            for line in find_chat_script_lines(user_query, history)
+        )
+
+        contents = [
+            types.Content(
+                role="model" if m["role"] == "assistant" else "user",
+                parts=[types.Part(text=m["text"])],
+            )
+            for m in history
+        ]
+        contents.append(types.Content(role="user", parts=[types.Part(text=(
+            f"Retrieved script lines:\n{script_lines or '(none found)'}\n\n"
+            f"User Question: {user_query}"
+        ))]))
+
         response = client.models.generate_content(
             model='gemini-3.8-flash',
-            contents=prompt,
+            contents=contents,
+            config=types.GenerateContentConfig(system_instruction=CHAT_INSTRUCTIONS),
         )
         ai_reply = response.text
     except Exception as e:
