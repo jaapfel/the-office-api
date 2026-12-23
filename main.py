@@ -41,9 +41,25 @@ def get_overview(db: Session = Depends(get_db)):
         for row in results
     ]
 
+    total_lines = db.query(ScriptModel).count()
+
+    line_count = func.count(ScriptModel.id).label('lines')
+    top_speakers = db.query(
+        ScriptModel.speaker,
+        line_count
+    ).group_by(ScriptModel.speaker).order_by(line_count.desc()).limit(5).all()
+
     return {
-        "total_lines": db.query(ScriptModel).count(),
-        "chart_data": chart_data
+        "total_lines": total_lines,
+        "chart_data": chart_data,
+        "top_characters": [
+            {
+                "name": row.speaker,
+                "lines": row.lines,
+                "percentage": round(row.lines / total_lines * 100, 1)
+            }
+            for row in top_speakers
+        ]
     }
 
 @app.get("/api/random-quote")
