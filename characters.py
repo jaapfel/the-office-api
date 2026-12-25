@@ -1,4 +1,4 @@
-"""Recognise characters in a search query and match them to speakers in the scripts."""
+"""Match the speaker labels in the scripts to characters."""
 import re
 from collections import Counter
 
@@ -39,16 +39,8 @@ ALIASES = {
 # Speaker labels that are not one character
 NOT_CHARACTERS = {"all", "everyone", "everybody", "group", "guy", "man", "woman", "both", "crowd"}
 
-# A minor character is only recognised when the name is the whole query, so that an
-# ordinary word that is also a speaker label ("host", "nurse") does not take over a search.
-MIN_LINES_WITHIN_QUERY = 100
-
-# Words around a name that do not describe a topic, as in "quotes by Dwight about beets"
-FILLER_WORDS = {
-    "a", "about", "all", "any", "by", "character", "find", "from", "line", "lines", "me",
-    "mention", "mentioning", "mentions", "of", "on", "quote", "quotes", "said", "say",
-    "says", "show", "that", "the", "with",
-}
+# Characters with fewer lines than this are left out of the character filter
+MIN_LINES_TO_LIST = 100
 
 
 def _key(name):
@@ -73,48 +65,14 @@ class CharacterIndex:
         for speaker, count in counts.items():
             self.line_counts[self.name_for(speaker)] += count
 
-        # Accept every alias of a character who has lines, also those never used as a label
-        present = set(self.names.values())
-        self.names.update({key: name for key, name in _CANONICAL.items() if name in present})
-
-        frequent = [k for k, n in self.names.items() if self.line_counts[n] >= MIN_LINES_WITHIN_QUERY]
-        frequent.sort(key=len, reverse=True)  # "michael scott" before "michael"
-        self._within_query = re.compile(
-            rf"\b({'|'.join(map(re.escape, frequent))})(?:['’]s)?\b", re.IGNORECASE
-        ) if frequent else None
-
     def name_for(self, speaker):
         """The character a speaker label stands for, or None."""
         return self.names.get(_key(speaker))
 
-    def find(self, query):
-        """Return (character, topic) for a query, with topic "" when it is only a name.
-
-        Returns None when the query names no character. With several names, the first wins.
-        """
-        name = self.names.get(_key(query))
-        if name:
-            return name, ""
-
-        match = self._within_query.search(query) if self._within_query else None
-        if not match:
-            return None
-        words = f"{query[:match.start()]} {query[match.end():]}".split()
-        while words and _is_filler(words[0]):
-            words.pop(0)
-        while words and _is_filler(words[-1]):
-            words.pop()
-        return self.names[match.group(1).casefold()], " ".join(words)
-
-
-def _is_filler(word):
-    word = re.sub(r"\W", "", word).casefold()
-    return not word or word in FILLER_WORDS
-
-
-def mention_pattern(name):
-    """Match a character's name in a line. Case matters: "Mark" is a name, "mark" is not."""
-    # Full names contain the first name, so only the one-word names are needed
-    names = [name] + [alias for alias in ALIASES.get(name, []) if " " not in alias]
-    forms = {form for n in names for form in (n, n.upper())}
-    return re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(forms)))})\b")
+    def listed(self):
+        """The characters to offer as a filter, the most talkative first."""
+        return [
+            {"name": name, "lines": lines}
+            for name, lines in self.line_counts.most_common()
+            if name is not None and lines >= MIN_LINES_TO_LIST
+        ]
