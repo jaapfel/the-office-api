@@ -12,10 +12,14 @@ import sqlite3
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def load_viewership(path):
+def load_episodes(path=os.path.join(HERE, "viewership.csv")):
+    """Return {(season, episode): {"title", "viewers_millions"}}."""
     with open(path, newline="", encoding="utf-8") as f:
         return {
-            (int(row["season"]), int(row["episode"])): float(row["us_viewers_millions"])
+            (int(row["season"]), int(row["episode"])): {
+                "title": row["title"],
+                "viewers_millions": float(row["us_viewers_millions"]),
+            }
             for row in csv.DictReader(f)
         }
 
@@ -50,7 +54,7 @@ def update_database(path, viewers):
 
 
 if __name__ == "__main__":
-    viewers = load_viewership(os.path.join(HERE, "viewership.csv"))
+    viewers = {key: info["viewers_millions"] for key, info in load_episodes().items()}
     update_scripts_csv(os.path.join(HERE, "scripts.csv"), viewers)
     update_database(os.path.join(HERE, "the_office.db"), viewers)
     print(f"Updated viewership for {len(viewers)} episodes")

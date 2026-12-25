@@ -1,6 +1,7 @@
 import os
 import json
 import random
+from collections import Counter
 from dotenv import load_dotenv
 
 from fastapi import FastAPI, Depends, HTTPException, Query
@@ -9,6 +10,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import init_db, get_db, ScriptModel, SessionLocal
 from vector_search import search_engine
+from characters import CharacterIndex
+from update_viewership import load_episodes
 from google import genai
 from google.genai import types
 
@@ -66,6 +69,43 @@ def get_overview(db: Session = Depends(get_db)):
             }
             for row in top_speakers
         ]
+    }
+
+EPISODES = load_episodes()
+EPISODE_TOP_SPEAKERS = 5
+
+@app.get("/api/episodes/{season}/{episode}")
+def get_episode(season: int, episode: int, db: Session = Depends(get_db)):
+    """Facts about one episode, next to the rest of its season. No AI involved."""
+    if (season, episode) not in EPISODES:
+        raise HTTPException(status_code=404, detail=f"There is no Season {season}, Episode {episode}.")
+
+    in_season = {e: info for (s, e), info in EPISODES.items() if s == season}
+    viewers = in_season[episode]["viewers_millions"]
+
+    speakers = [
+        row.speaker for row in
+        db.query(ScriptModel.speaker).filter_by(season=season, episode=episode).all()
+    ]
+    index = CharacterIndex(speakers)
+    lines = Counter(index.name_for(speaker) for speaker in speakers)
+    del lines[None]  # "All", "Everyone" and the like are not one character
+
+    return {
+        "season": season,
+        "episode": episode,
+        "title": in_season[episode]["title"],
+        "viewers_millions": viewers,
+        "season_average_millions": round(
+            sum(info["viewers_millions"] for info in in_season.values()) / len(in_season), 2
+        ),
+        "season_rank": 1 + sum(info["viewers_millions"] > viewers for info in in_season.values()),
+        "total_lines": len(speakers),
+        "top_speakers": [
+            {"name": name, "lines": count}
+            for name, count in lines.most_common(EPISODE_TOP_SPEAKERS)
+        ],
+        "season_titles": [in_season[e]["title"] for e in sorted(in_season)],
     }
 
 @app.get("/api/random-quote")
