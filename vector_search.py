@@ -1,13 +1,12 @@
 import hashlib
 import os
 import random
-import re
 import zipfile
 import zlib
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
-from characters import CharacterIndex, mention_pattern
+from characters import CharacterIndex
 from database import SessionLocal, ScriptModel
 
 MODEL_NAME = 'all-MiniLM-L6-v2'
@@ -15,10 +14,6 @@ MODEL_NAME = 'all-MiniLM-L6-v2'
 # on a CPU, so the file is committed. It is rebuilt automatically whenever the
 # script lines or MODEL_NAME change; commit the new file when that happens.
 EMBEDDINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "script_embeddings.npz")
-
-# "[whispers to Dwight] See?" does not say his name out loud
-STAGE_DIRECTION = re.compile(r"\[.*?\]")
-
 
 def _fingerprint(texts):
     digest = hashlib.sha256(MODEL_NAME.encode("utf-8"))
@@ -118,50 +113,40 @@ class ScriptVectorSearch:
         top_indices = np.argsort(similarities)[::-1][:top_k]
         return [self._result(idx, similarities[idx]) for idx in top_indices]
 
-    def search_character(self, query: str, limit: int = 5):
-        """If the query names a character, find lines they say and lines by others that name them.
+    def find_lines(self, query: str = "", speaker: str = None, limit: int = 5):
+        """Lines matching the query, optionally only those said by one character.
 
-        Lines are ranked by the rest of the query. When the query is only a name there is
-        nothing to rank by, so they are a mix from the whole series, without scores.
+        Without a query there is nothing to rank by, so a character's lines are a mix
+        from the whole series, without scores. Without either, nothing is returned.
         """
-        found = self.characters.find(query) if self.characters else None
-        if not found:
-            return None
-        name, topic = found
+        query = query.strip()
+        if self.embeddings_cache is None or not (query or speaker):
+            return {"total": 0, "results": []}
 
-        mentions_name = mention_pattern(name).search
-        said_by, mentions = [], []
-        for idx, item in enumerate(self.scripts_cache):
-            if self.characters.name_for(item['speaker']) == name:
-                said_by.append(idx)
-            elif mentions_name(STAGE_DIRECTION.sub("", item['line_text'])):
-                mentions.append(idx)
+        indices = range(len(self.scripts_cache))
+        if speaker:
+            indices = [
+                idx for idx in indices
+                if self.characters.name_for(self.scripts_cache[idx]['speaker']) == speaker
+            ]
 
-        similarities = self._similarities(topic) if topic else None
+        similarities = self._similarities(query) if query else None
+        if similarities is not None:
+            indices = sorted(indices, key=lambda idx: -similarities[idx])
+        else:
+            indices = self._browse_order(indices, speaker)
 
-        def section(indices):
-            if similarities is not None:
-                indices = sorted(indices, key=lambda idx: -similarities[idx])
-            else:
-                indices = self._browse_order(indices, name)
-            # The same short line can occur many times
-            unique = {}
-            for idx in indices:
-                unique.setdefault(self.scripts_cache[idx]['line_text'], idx)
-            unique = list(unique.values())
-            return {
-                "total": len(unique),
-                "results": [
-                    self._result(idx, None if similarities is None else similarities[idx])
-                    for idx in unique[:limit]
-                ]
-            }
-
+        # The same short line can occur many times
+        unique = {}
+        for idx in indices:
+            unique.setdefault(self.scripts_cache[idx]['line_text'], idx)
+        unique = list(unique.values())
         return {
-            "name": name,
-            "topic": topic,
-            "said_by": section(said_by),
-            "mentions": section(mentions)
+            "total": len(unique),
+            "results": [
+                self._result(idx, None if similarities is None else similarities[idx])
+                for idx in unique[:limit]
+            ]
         }
 
     def _browse_order(self, indices, name):

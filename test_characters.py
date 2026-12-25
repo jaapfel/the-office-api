@@ -1,7 +1,7 @@
 """Run with: python -m pytest test_characters.py"""
 import pytest
 
-from characters import CharacterIndex, mention_pattern
+from characters import CharacterIndex
 
 SPEAKERS = (
     ["Michael"] * 200 + ["Michael ", "MIchael", "Michael [on phone]"]
@@ -17,41 +17,18 @@ def index():
     return CharacterIndex(SPEAKERS)
 
 
-@pytest.mark.parametrize("query, expected", [
-    ("michael", ("Michael", "")),
-    (" Michael Scott ", ("Michael", "")),
-    ("quotes by Michael", ("Michael", "")),
-    ("Michael's quotes about paper", ("Michael", "paper")),
-    ("daryl", ("Darryl", "")),
-    ("david wallace", ("David", "")),
-    ("todd", ("Packer", "")),
-    ("mose", ("Mose", "")),
-    ("pam's mom", ("Pam's Mom", "")),
-    ("darryl and michael in the warehouse", ("Darryl", "and michael in the warehouse")),
-    ("fire safety panic", None),
-    ("nurse at the hospital", None),
-    ("all", None),
-    ("all the beets", None),
-    ("michaelangelo", None),
-    ("", None),
-])
-def test_find(index, query, expected):
-    assert index.find(query) == expected
-
-
 def test_labels_for_the_same_person_are_combined(index):
     assert index.name_for("Michael [on phone]") == "Michael"
+    assert index.name_for("Daryl") == "Darryl"
     assert index.line_counts["Michael"] == 203
     assert index.name_for("Pam's Mom") == "Pam's Mom"
     assert index.name_for("All") is None
 
 
+def test_listed_characters_have_enough_lines_most_first(index):
+    assert [c["name"] for c in index.listed()] == ["Michael", "David", "Packer", "Darryl"]
+    assert index.listed()[0] == {"name": "Michael", "lines": 203}
+
+
 def test_no_speakers():
-    assert CharacterIndex([]).find("michael") is None
-
-
-def test_mentions():
-    assert mention_pattern("Darryl").search("Where is Daryl?")
-    assert mention_pattern("Michael").search("MICHAEL! Michael's here")
-    assert not mention_pattern("Mark").search("On your mark")
-    assert not mention_pattern("Jan").search("See you in January")
+    assert CharacterIndex([]).listed() == []

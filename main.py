@@ -162,17 +162,18 @@ def analyze_episode_sentiment(data: dict):
 
     return {**analysis, "lines_analyzed": len(results)}
 
+@app.get("/api/characters")
+def get_characters():
+    index = search_engine.characters
+    return {"characters": index.listed() if index else []}
+
 @app.get("/api/search")
 def search_quotes(
-    q: str = Query(..., description="Natural language search query, or a character's name"),
-    limit: int = Query(5, ge=1, le=100, description="Lines to return in each character section")
+    q: str = Query("", description="Natural language search query"),
+    speaker: str = Query(None, description="Only lines said by this character, as named by /api/characters"),
+    limit: int = Query(5, ge=1, le=100, description="Most lines to return")
 ):
-    return {
-        "query": q,
-        "results": search_engine.search(q, top_k=4),
-        # Lines by and about the character named in the query, or null when it names none
-        "character": search_engine.search_character(q, limit=limit)
-    }
+    return {"query": q, "speaker": speaker, **search_engine.find_lines(q, speaker=speaker, limit=limit)}
 
 CHAT_SCRIPT_LINES = 12
 CHAT_MIN_LINE_WORDS = 5
