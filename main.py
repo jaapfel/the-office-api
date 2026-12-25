@@ -31,10 +31,16 @@ def startup_event():
 
 @app.get("/api/overview")
 def get_overview(db: Session = Depends(get_db)):
-    results = db.query(
+    # One row per episode first, so episodes with more lines don't count for more
+    episodes = db.query(
         ScriptModel.season,
-        func.avg(ScriptModel.us_viewers_millions).label('avg_viewers')
-    ).group_by(ScriptModel.season).order_by(ScriptModel.season).all()
+        func.max(ScriptModel.us_viewers_millions).label('viewers')
+    ).group_by(ScriptModel.season, ScriptModel.episode).subquery()
+
+    results = db.query(
+        episodes.c.season,
+        func.avg(episodes.c.viewers).label('avg_viewers')
+    ).group_by(episodes.c.season).order_by(episodes.c.season).all()
 
     chart_data = [
         {"season": f"S{row.season}", "viewership": round(row.avg_viewers, 2)}
@@ -93,37 +99,52 @@ def get_random_quote():
         "episode_title": f"Season {random_line.season}, Episode {random_line.episode}"
     }
 
+ANALYSIS_KEYS = ("main_characters", "sentiment", "summary")
+
+def parse_analysis(raw_text):
+    """Return the model's answer as a dict of strings, or raise ValueError."""
+    analysis = json.loads(raw_text.replace("```json", "").replace("```", "").strip())
+    if not isinstance(analysis, dict) or not all(analysis.get(key) for key in ANALYSIS_KEYS):
+        raise ValueError(f"Response is missing one of {ANALYSIS_KEYS}")
+    return {
+        key: ", ".join(map(str, value)) if isinstance(value, list) else str(value)
+        for key, value in ((key, analysis[key]) for key in ANALYSIS_KEYS)
+    }
+
 @app.post("/api/analyze")
 def analyze_episode_sentiment(data: dict):
-    season = int(data.get("season", 1))
-    episode_number = int(data.get("episode_number", 1))
+    try:
+        season = int(data.get("season", 1))
+        episode_number = int(data.get("episode_number", 1))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Season and episode must be numbers.")
 
     session = SessionLocal()
     results = session.query(
         ScriptModel.speaker,
         ScriptModel.line_text
-    ).filter_by(season=season, episode=episode_number).limit(120).all()
+    ).filter_by(season=season, episode=episode_number).order_by(ScriptModel.id).all()
     session.close()
 
     if not results:
-        return {
-            "main_character": "Unknown",
-            "sentiment": "Neutral",
-            "summary": f"No script records found for Season {season}, Episode {episode_number}."
-        }
+        raise HTTPException(
+            status_code=404,
+            detail=f"No script records found for Season {season}, Episode {episode_number}."
+        )
 
-    script_snippet = "\n".join([f"{r.speaker}: {r.line_text}" for r in results])
+    script = "\n".join([f"{r.speaker}: {r.line_text}" for r in results])
 
     prompt = f"""
-    Analyze the following script excerpt from Season {season}, Episode {episode_number} of 'The Office'.
+    Analyze the following script of Season {season}, Episode {episode_number} of 'The Office'.
     Do not give a generic summary. Provide insights unique to these exact lines.
+    Cover the whole episode, including how it ends.
     Return a JSON object with EXACTLY these three keys:
     1. "main_characters": The primary three characters driving the episode's dialogue or plot comma separated.
     2. "sentiment": A descriptive emotional sentiment rating (e.g., "Wholesome / Heartwarming", "Chaotic / High Panic").
     3. "summary": A professional 2-3 sentence summary evaluating the narrative themes and comedic tone.
 
-    Script Excerpt:
-    {script_snippet}
+    Full Script:
+    {script}
 
     Return ONLY valid raw JSON without markdown code blocks or backticks.
     """
@@ -133,15 +154,13 @@ def analyze_episode_sentiment(data: dict):
             model='gemini-3.8-flash',
             contents=prompt,
         )
-        raw_text = response.text.replace("```json", "").replace("```", "").strip()
-        return json.loads(raw_text)
+        analysis = parse_analysis(response.text)
     except Exception as e:
         print(f"SDK Analysis Error: {e}")
-        return {
-            "main_character": "Michael Scott",
-            "sentiment": "Awkward / Comedy",
-            "summary": f"Season {season}, Episode {episode_number} features classic Dunder Mifflin workplace antics and character interactions."
-        }
+        # Say it failed rather than returning an analysis the model did not write
+        raise HTTPException(status_code=502, detail="The AI analysis failed. Please try again.")
+
+    return {**analysis, "lines_analyzed": len(results)}
 
 @app.get("/api/search")
 def search_quotes(
