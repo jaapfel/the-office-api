@@ -109,6 +109,34 @@ def get_episode(season: int, episode: int, db: Session = Depends(get_db)):
         "season_titles": [in_season[e]["title"] for e in sorted(in_season)],
     }
 
+@app.get("/api/seasons/{season}")
+def get_season(season: int):
+    """Facts about a whole season. No AI involved."""
+    numbers = sorted(e for s, e in EPISODES if s == season)
+    if not numbers:
+        raise HTTPException(status_code=404, detail=f"There is no Season {season}.")
+
+    counts = get_line_counts()
+    episodes = [
+        {
+            "episode": e,
+            **EPISODES[season, e],
+            "unusual": insights.unusual_episode(EPISODES, season, e),
+        }
+        for e in numbers
+    ]
+    return {
+        "season": season,
+        "average_millions": round(sum(e["viewers_millions"] for e in episodes) / len(episodes), 2),
+        "total_lines": counts.season_totals[season],
+        "top_speakers": [
+            {"name": name, "lines": lines}
+            for name, lines in counts.by_season[season].most_common(EPISODE_TOP_SPEAKERS)
+        ],
+        "season_titles": [e["title"] for e in episodes],
+        "episodes": episodes,
+    }
+
 def ask_for_json(prompt):
     response = client.models.generate_content(model='gemini-3.8-flash', contents=prompt)
     return json.loads(response.text.replace("```json", "").replace("```", "").strip())
@@ -185,6 +213,13 @@ def describe_screen(screen):
         return ""
     page = screen.get("page")
     try:
+        if page == "analysis" and screen.get("episode") is None:
+            season = int(screen["season"])
+            facts = get_season(season)
+            facts.pop("season_titles")
+            if season - 1 in {s for s, _ in EPISODES}:
+                facts["compared_with_previous_season"] = get_season_change(season)
+            return f"The analysis page for a whole season. Its facts: {json.dumps(facts)}"
         if page == "analysis":
             season, episode = int(screen["season"]), int(screen["episode"])
             session = SessionLocal()
@@ -193,9 +228,8 @@ def describe_screen(screen):
             facts.pop("season_titles")
             return f"The analysis page for one episode. Its facts: {json.dumps(facts)}"
         if page == "overview":
-            season = screen.get("season")
-            facts = get_season_change(None if season is None else int(season))
-            return f"The overview, comparing a season with the one before. The facts: {json.dumps(facts)}"
+            averages = {f"Season {s}": get_season(s)["average_millions"] for s in sorted({s for s, _ in EPISODES})}
+            return f"The overview, with a chart of average U.S. viewers in millions per season: {json.dumps(averages)}"
         if page == "search":
             speaker = screen.get("speaker")
             if speaker in get_line_counts().by_episode:
@@ -273,8 +307,63 @@ def parse_analysis(raw_text):
         for key, value in ((key, analysis[key]) for key in ANALYSIS_KEYS)
     }
 
+season_analysis_cache = {}
+
+def analyze_season(season):
+    if season not in season_analysis_cache:
+        session = SessionLocal()
+        results = session.query(
+            ScriptModel.episode,
+            ScriptModel.speaker,
+            ScriptModel.line_text
+        ).filter_by(season=season).order_by(ScriptModel.episode, ScriptModel.id).all()
+        session.close()
+
+        if not results:
+            raise HTTPException(status_code=404, detail=f"No script records found for Season {season}.")
+
+        script = []
+        for i, row in enumerate(results):
+            if i == 0 or row.episode != results[i - 1].episode:
+                title = EPISODES.get((season, row.episode), {}).get("title", "")
+                script.append(f"\n## Episode {row.episode}: {title}")
+            script.append(f"{row.speaker}: {row.line_text}")
+        script = "\n".join(script)
+
+        prompt = f"""
+    Analyze the following scripts of every episode in Season {season} of 'The Office'.
+    Do not give a generic summary. Provide insights unique to these exact lines.
+    Cover how the season develops from its first episode to its last.
+    Return a JSON object with EXACTLY these three keys:
+    1. "main_characters": The primary three characters driving the season's dialogue or plot comma separated.
+    2. "sentiment": A descriptive emotional sentiment rating for the season.
+    3. "summary": A professional 3-5 sentence summary of the story arcs, narrative themes and how the tone changes.
+
+    Season Script:
+    {script}
+
+    Return ONLY valid raw JSON without markdown code blocks or backticks.
+    """
+
+        try:
+            response = client.models.generate_content(model='gemini-3.8-flash', contents=prompt)
+            analysis = parse_analysis(response.text)
+        except Exception as e:
+            print(f"SDK Season Analysis Error: {e}")
+            raise HTTPException(status_code=502, detail="The AI analysis failed. Please try again.")
+
+        season_analysis_cache[season] = {**analysis, "lines_analyzed": len(results)}
+    return season_analysis_cache[season]
+
 @app.post("/api/analyze")
 def analyze_episode_sentiment(data: dict):
+    # An episode number of null asks about the whole season
+    if "episode_number" in data and data["episode_number"] is None:
+        try:
+            return analyze_season(int(data.get("season", 1)))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Season must be a number.")
+
     try:
         season = int(data.get("season", 1))
         episode_number = int(data.get("episode_number", 1))
