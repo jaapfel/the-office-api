@@ -69,3 +69,16 @@ def test_overview_averages_episodes_not_lines(api):
 
     # Season 1: (11.23 + 5.95 + 5.83 + 5.26 + 5.03 + 4.83) / 6
     assert seasons[0] == {"season": "S1", "viewership": 6.36}
+
+
+def test_episode_facts(api):
+    body = api.client.get("/api/episodes/5/13").json()
+
+    assert body["title"] == "Stress Relief"
+    assert (body["viewers_millions"], body["season_rank"], body["total_lines"]) == (22.91, 1, 416)
+    assert body["top_speakers"][0]["name"] == "Michael"
+    assert len(body["season_titles"]) == 26
+
+
+def test_unknown_episode_has_no_facts(api):
+    assert api.client.get("/api/episodes/1/20").status_code == 404
