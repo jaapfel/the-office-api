@@ -12,6 +12,7 @@ from database import init_db, get_db, ScriptModel, SessionLocal
 from vector_search import search_engine
 from characters import CharacterIndex
 from update_viewership import load_episodes
+import insights
 from google import genai
 from google.genai import types
 
@@ -108,6 +109,127 @@ def get_episode(season: int, episode: int, db: Session = Depends(get_db)):
         "season_titles": [in_season[e]["title"] for e in sorted(in_season)],
     }
 
+def ask_for_json(prompt):
+    response = client.models.generate_content(model='gemini-3.8-flash', contents=prompt)
+    return json.loads(response.text.replace("```json", "").replace("```", "").strip())
+
+# The data does not change while the server runs, so work is done once and kept
+line_counts_cache = []
+explanation_cache = {}
+suggestion_cache = {}
+
+def get_line_counts():
+    if not line_counts_cache:
+        session = SessionLocal()
+        rows = session.query(ScriptModel.season, ScriptModel.episode, ScriptModel.speaker).all()
+        session.close()
+        line_counts_cache.append(insights.LineCounts(rows))
+    return line_counts_cache[0]
+
+def get_season_change(season):
+    seasons = {s for s, _ in EPISODES}
+    if season is None:
+        season = insights.biggest_drop_season(EPISODES)
+    if season not in seasons or season - 1 not in seasons:
+        raise HTTPException(status_code=404, detail="There is no earlier season to compare with.")
+    return insights.season_change(EPISODES, get_line_counts(), season)
+
+@app.get("/api/trend")
+def get_trend(season: int = None):
+    """What changed from the season before. By default, the season with the biggest drop."""
+    return get_season_change(season)
+
+def parse_explanation(answer, facts):
+    """Keep only reasons with text, citing only episodes that are in the facts."""
+    known = insights.cited_episodes(facts)
+    reasons = []
+    for reason in answer["reasons"]:
+        cited = []
+        for item in reason.get("episodes") or []:
+            key = (int(item["season"]), int(item["episode"]))
+            if key in known:
+                cited.append({"season": key[0], "episode": key[1], "title": known[key]})
+        if reason.get("text"):
+            reasons.append({"text": str(reason["text"]), "episodes": cited})
+    if not answer.get("headline") or not reasons:
+        raise ValueError("Explanation has no headline or no reasons")
+    return {"headline": str(answer["headline"]), "reasons": reasons[:4]}
+
+@app.get("/api/trend/explain")
+def explain_trend(season: int = None):
+    facts = get_season_change(season)
+    if facts["season"] not in explanation_cache:
+        prompt = f"""
+        Explain how U.S. viewership of 'The Office' changed from season {facts['season'] - 1} to season {facts['season']}.
+        Use ONLY the facts below. Do not add events, numbers or causes that are not in them.
+        The facts show what changed at the same time, not what caused it, so never state a cause as certain.
+        If the audience was already moving the same way the season before (earlier_change_percent), say so.
+        A character's share is their percentage of all script lines in the season.
+
+        Facts: {json.dumps(facts)}
+
+        Return ONLY raw JSON: {{"headline": "one sentence", "reasons": [{{"text": "one or two sentences",
+        "episodes": [{{"season": 0, "episode": 0}}]}}]}}
+        Give two to four reasons, each citing the episodes from the facts that support it.
+        """
+        try:
+            explanation_cache[facts["season"]] = parse_explanation(ask_for_json(prompt), facts)
+        except Exception as e:
+            print(f"Trend Explanation Error: {e}")
+            raise HTTPException(status_code=502, detail="The AI explanation failed. The figures are still correct.")
+    return explanation_cache[facts["season"]]
+
+def describe_screen(screen):
+    """Say what the user is looking at, using our own data rather than text from the request."""
+    if not isinstance(screen, dict):
+        return ""
+    page = screen.get("page")
+    try:
+        if page == "analysis":
+            season, episode = int(screen["season"]), int(screen["episode"])
+            session = SessionLocal()
+            facts = get_episode(season, episode, session)
+            session.close()
+            facts.pop("season_titles")
+            return f"The analysis page for one episode. Its facts: {json.dumps(facts)}"
+        if page == "overview":
+            season = screen.get("season")
+            facts = get_season_change(None if season is None else int(season))
+            return f"The overview, comparing a season with the one before. The facts: {json.dumps(facts)}"
+        if page == "search":
+            speaker = screen.get("speaker")
+            if speaker in get_line_counts().by_episode:
+                return f"Quote search, filtered to lines said by {speaker}."
+            return "Quote search, across all characters."
+    except (HTTPException, KeyError, TypeError, ValueError):
+        pass
+    return ""
+
+@app.post("/api/suggestions")
+def suggest_questions(data: dict):
+    screen = describe_screen(data.get("screen")) or "The dashboard, with no particular page."
+    if screen not in suggestion_cache:
+        prompt = f"""
+        A user of an analytics dashboard about 'The Office' can ask an assistant questions.
+        The assistant knows the script lines, U.S. viewers per episode, and the show.
+        On screen: {screen}
+
+        Suggest three short questions (under 70 characters) this user is likely to want to ask next.
+        Each must make sense on its own, naming the season, episode or character it is about.
+        Ask about reasons and patterns, not facts already on screen.
+
+        Return ONLY a raw JSON list of three strings.
+        """
+        try:
+            questions = ask_for_json(prompt)
+            if not isinstance(questions, list) or not all(isinstance(q, str) and q for q in questions):
+                raise ValueError("Suggestions are not a list of questions")
+            suggestion_cache[screen] = questions[:3]
+        except Exception as e:
+            print(f"Suggestion Error: {e}")
+            raise HTTPException(status_code=502, detail="Suggestions are unavailable.")
+    return {"questions": suggestion_cache[screen]}
+
 @app.get("/api/random-quote")
 def get_random_quote():
     session = SessionLocal()
@@ -174,6 +296,19 @@ def analyze_episode_sentiment(data: dict):
 
     script = "\n".join([f"{r.speaker}: {r.line_text}" for r in results])
 
+    unusual = None
+    if (season, episode_number) in EPISODES:
+        unusual = insights.unusual_episode(EPISODES, season, episode_number)
+    unusual_request = ""
+    if unusual:
+        title = EPISODES[season, episode_number]["title"]
+        unusual_request = f"""
+    This episode, "{title}", drew {unusual['viewers_millions']}M U.S. viewers, {unusual['percent']}% {unusual['direction']} the
+    season's typical {unusual['typical_millions']}M. Add a fourth key, "unusual_reason": one or two sentences on the most
+    likely reason, using what you know about how it was broadcast and what happens in it. Say "likely" or "may",
+    and if you do not know of a reason, say so.
+    """
+
     prompt = f"""
     Analyze the following script of Season {season}, Episode {episode_number} of 'The Office'.
     Do not give a generic summary. Provide insights unique to these exact lines.
@@ -183,6 +318,7 @@ def analyze_episode_sentiment(data: dict):
     2. "sentiment": A descriptive emotional sentiment rating (e.g., "Wholesome / Heartwarming", "Chaotic / High Panic").
     3. "summary": A professional 2-3 sentence summary evaluating the narrative themes and comedic tone.
 
+    {unusual_request}
     Full Script:
     {script}
 
@@ -195,12 +331,15 @@ def analyze_episode_sentiment(data: dict):
             contents=prompt,
         )
         analysis = parse_analysis(response.text)
+        if unusual:
+            reason = json.loads(response.text.replace("```json", "").replace("```", "").strip()).get("unusual_reason")
+            unusual["reason"] = str(reason) if reason else None
     except Exception as e:
         print(f"SDK Analysis Error: {e}")
         # Say it failed rather than returning an analysis the model did not write
         raise HTTPException(status_code=502, detail="The AI analysis failed. Please try again.")
 
-    return {**analysis, "lines_analyzed": len(results)}
+    return {**analysis, "lines_analyzed": len(results), "unusual": unusual}
 
 @app.get("/api/characters")
 def get_characters():
@@ -227,6 +366,8 @@ CHAT_OFF_TOPIC_RESPONSE = (
 
 CHAT_INSTRUCTIONS = f"""
 You are an expert AI data analytics assistant specialized in the American TV show 'The Office', its script lines, character dynamics, and live broadcast viewership ratings.
+
+A question may also come with what the user is looking at on the dashboard, with its figures. Use those figures when they help.
 
 Each user question comes with script lines retrieved from the database, with the US viewers of the episode each line is from. Use the ones that are relevant to answer the question intelligently and analytically. Do not just list quotes: evaluate them, explain trends, and provide deep context. Cite the season and episode of the lines you use.
 
@@ -296,6 +437,9 @@ def chat_with_office_ai(data: dict):
             for line in find_chat_script_lines(user_query, history)
         )
 
+        screen = describe_screen(data.get("screen"))
+        on_screen = f"The user is looking at: {screen}\n\n" if screen else ""
+
         contents = [
             types.Content(
                 role="model" if m["role"] == "assistant" else "user",
@@ -304,6 +448,7 @@ def chat_with_office_ai(data: dict):
             for m in history
         ]
         contents.append(types.Content(role="user", parts=[types.Part(text=(
+            f"{on_screen}"
             f"Retrieved script lines:\n{script_lines or '(none found)'}\n\n"
             f"User Question: {user_query}"
         ))]))

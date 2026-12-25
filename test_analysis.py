@@ -42,7 +42,9 @@ def test_sends_the_whole_episode(api):
     response = analyze(api)
 
     assert response.status_code == 200
-    assert response.json() == {**ANSWER, "main_characters": "Michael, Dwight", "lines_analyzed": 416}
+    assert response.json() == {**ANSWER, "main_characters": "Michael, Dwight", "lines_analyzed": 416, "unusual": {
+        "direction": "above", "percent": 172, "viewers_millions": 22.91, "typical_millions": 8.41, "reason": None
+    }}
     # The last line of the episode reaches the model, not only the first 120
     assert "you can throw away those" in api.prompts[0]
 
